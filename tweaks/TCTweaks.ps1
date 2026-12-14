@@ -10,7 +10,7 @@ param([switch]$Updated)
 $AppVersion = '1.2.0'
 
 # Paste the web address of the newest TCTweaks.ps1 between the quotes to turn on auto-update.
-$UpdateUrl = ''
+$UpdateUrl = 'https://raw.githubusercontent.com/TC-Tweaks/TC-tweaks/refs/heads/main/tweaks/TCTweaks.ps1'
 
 # ---------- Self-elevate (tweaks need admin rights) ----------
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
