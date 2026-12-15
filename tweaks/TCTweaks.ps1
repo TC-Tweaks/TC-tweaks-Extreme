@@ -7,10 +7,14 @@
 
 param([switch]$Updated)
 
-$AppVersion = '1.2.0'
+$AppVersion = '1.4.0'
 
 # Paste the web address of the newest TCTweaks.ps1 between the quotes to turn on auto-update.
-$UpdateUrl = 'https://raw.githubusercontent.com/TC-Tweaks/TC-tweaks/refs/heads/main/tweaks/TCTweaks.ps1'
+$UpdateUrl = ''
+
+# Lemon Squeezy product ID. When this is filled in, a purchase code is needed to use the app.
+# Blank = no login (use this for your own testing copy).
+$LicenseProductId = ''
 
 # ---------- Self-elevate (tweaks need admin rights) ----------
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -107,9 +111,13 @@ function Invoke-SelfUpdate {
         $txt = Get-Content $tmp -Raw
         if ($txt -match "AppVersion\s*=\s*'([0-9.]+)'") { $remote = $Matches[1] } else { return }
         if ([version]$remote -le [version]$AppVersion) { Remove-Item $tmp -Force -ErrorAction SilentlyContinue; return }
-        # keep this copy's update address inside the new version
-        if ($UpdateUrl) {
-            $txt = [regex]::Replace($txt, "(?m)^(\`$UpdateUrl\s*=\s*)'[^']*'", { param($m) $m.Groups[1].Value + "'" + $UpdateUrl + "'" })
+        # keep this copy's own settings (update address, product ID) inside the new version
+        foreach ($name in @('UpdateUrl', 'LicenseProductId')) {
+            $val = Get-Variable -Name $name -ValueOnly
+            if ($val) {
+                $pattern = "(?m)^(\`$$name\s*=\s*)'[^']*'"
+                $txt = [regex]::Replace($txt, $pattern, { param($m) $m.Groups[1].Value + "'" + $val + "'" })
+            }
         }
         Set-Content -Path $tmp -Value $txt -Encoding UTF8
         # only install the download if it is a valid PowerShell script
@@ -261,6 +269,14 @@ $Tweaks = @(
     @{ Cat='Gaming'; Name='Block notification pop-ups'; Type='reg'
        Desc='No Windows notification banners popping up over your game.'
        Items=@( @{P='HKCU:\Software\Microsoft\Windows\CurrentVersion\PushNotifications'; N='ToastEnabled'; V=0; D=1; K='DWord'} ) },
+
+    @{ Cat='Gaming'; Name='Optimise windowed and borderless games'; Rec=$true; Type='reg'
+       Desc='Lets Windows use a faster display path for games in windowed mode. Lower delay, smoother frames.'
+       Items=@( @{P='HKCU:\Software\Microsoft\DirectX\UserGpuPreferences'; N='DirectXUserGlobalSettings'; V='SwapEffectUpgradeEnable=1;VRROptimizeEnable=1;'; D=$null; K='String'} ) },
+
+    @{ Cat='Gaming'; Name='Turn off Game Bar completely'; Restart=$true; Type='reg'
+       Desc='Switches off the Xbox Game Bar and its recording features entirely. Win+G stops working.'
+       Items=@( @{P='HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR'; N='AllowGameDVR'; V=0; D=$null; K='DWord'} ) },
 
     # ---------------- MOUSE / KEYBOARD / USB ----------------
     @{ Cat='Input'; Name='Turn off mouse acceleration'; Rec=$true; Restart=$true; Type='reg'
@@ -725,6 +741,121 @@ function New-FlatButton($text, $x, $y, $w, $h, $back, $fore) {
     return $b
 }
 
+# ---------- License / login ----------
+$LicenseFile = Join-Path $DataDir 'license.json'
+$LicenseApi  = 'https://api.lemonsqueezy.com/v1/licenses'
+
+function Invoke-LicenseApi($action, $body) {
+    $j = $null
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $r = Invoke-RestMethod -Method Post -Uri "$LicenseApi/$action" -Body $body -Headers @{ Accept = 'application/json' } -TimeoutSec 10
+        return @{ Ok = $true; Data = $r }
+    } catch {
+        $msg = $null; $net = $true
+        if ($_.ErrorDetails -and $_.ErrorDetails.Message) {
+            try { $j = $_.ErrorDetails.Message | ConvertFrom-Json; $net = $false; if ($j.error) { $msg = $j.error } } catch { }
+        }
+        return @{ Ok = $false; NetworkError = $net; Message = $msg; Data = $j }
+    }
+}
+function Test-ProductMatch($meta) {
+    if (-not $LicenseProductId) { return $true }
+    return ("$($meta.product_id)" -eq "$LicenseProductId")
+}
+function Get-StoredLicense {
+    if (Test-Path $LicenseFile) { try { return (Get-Content $LicenseFile -Raw | ConvertFrom-Json) } catch { } }
+    return $null
+}
+function Save-StoredLicense($key, $inst) {
+    [pscustomobject]@{ Key = $key; Instance = $inst; Validated = (Get-Date).ToString('o') } | ConvertTo-Json | Set-Content -Path $LicenseFile -Encoding UTF8
+}
+function Test-StoredLicense {
+    $st = Get-StoredLicense
+    if (-not $st -or -not $st.Key -or -not $st.Instance) { return $false }
+    try { if (((Get-Date) - [datetime]$st.Validated).TotalHours -lt 24) { return $true } } catch { }   # checked recently
+    $r = Invoke-LicenseApi 'validate' @{ license_key = $st.Key; instance_id = $st.Instance }
+    if ($r.Ok) {
+        $ok = ($r.Data.valid -eq $true) -and (Test-ProductMatch $r.Data.meta)
+        if ($ok) { Save-StoredLicense $st.Key $st.Instance }
+        return $ok
+    }
+    if ($r.NetworkError) {   # offline: allow up to 7 days after the last good check
+        try { return (((Get-Date) - [datetime]$st.Validated).TotalDays -lt 7) } catch { return $false }
+    }
+    return $false
+}
+function Request-Activation($key) {
+    $r = Invoke-LicenseApi 'activate' @{ license_key = $key; instance_name = $env:COMPUTERNAME }
+    if (-not $r.Ok) {
+        if ($r.NetworkError) { return @{ Ok = $false; Message = 'Could not reach the license server. Check your internet and try again.' } }
+        $m = if ($r.Message) { $r.Message } else { 'That code was not accepted.' }
+        return @{ Ok = $false; Message = $m }
+    }
+    $d = $r.Data
+    if ($d.activated -ne $true) {
+        $m = if ($d.error) { $d.error } else { 'That code was not accepted.' }
+        return @{ Ok = $false; Message = $m }
+    }
+    if (-not (Test-ProductMatch $d.meta)) {
+        [void](Invoke-LicenseApi 'deactivate' @{ license_key = $key; instance_id = $d.instance.id })
+        return @{ Ok = $false; Message = 'That code is not for this product.' }
+    }
+    Save-StoredLicense $key $d.instance.id
+    return @{ Ok = $true }
+}
+function Invoke-Deactivate {
+    $st = Get-StoredLicense
+    if ($st -and $st.Key -and $st.Instance) { [void](Invoke-LicenseApi 'deactivate' @{ license_key = $st.Key; instance_id = $st.Instance }) }
+    Remove-Item $LicenseFile -Force -ErrorAction SilentlyContinue
+}
+
+function Show-LicenseLogin {
+    $script:licenseOk = $false
+    $dlg = New-Object Windows.Forms.Form
+    $dlg.Text = 'TC Tweaks - Activate'
+    $dlg.ClientSize = New-Object Drawing.Size(460, 250)
+    $dlg.StartPosition = 'CenterScreen'; $dlg.FormBorderStyle = 'FixedDialog'
+    $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false
+    $dlg.BackColor = $cBg; $dlg.Font = New-Object Drawing.Font('Segoe UI', 9)
+    if ($form.Icon) { $dlg.Icon = $form.Icon }
+    $dlg.Controls.Add((New-Label 'Activate TC Tweaks' 28 20 400 38 18 ([Drawing.FontStyle]::Bold) $cText))
+    $dlg.Controls.Add((New-Label 'Enter the code from your purchase email.' 30 62 400 22 10 ([Drawing.FontStyle]::Regular) $cMuted))
+
+    $box = New-Object Windows.Forms.TextBox
+    $box.Location = New-Object Drawing.Point(30, 98); $box.Size = New-Object Drawing.Size(400, 30)
+    $box.Font = New-Object Drawing.Font('Consolas', 11)
+    $box.BackColor = $cRow; $box.ForeColor = $cText; $box.BorderStyle = 'FixedSingle'
+    $dlg.Controls.Add($box)
+
+    $msg = New-Label '' 30 136 400 38 9 ([Drawing.FontStyle]::Regular) $cRed
+    $dlg.Controls.Add($msg)
+    $btnGo   = New-FlatButton 'Activate' 30 190 190 40 $cBlue ([Drawing.Color]::White)
+    $btnQuit = New-FlatButton 'Exit'     240 190 190 40 $cRow $cText
+    $dlg.Controls.AddRange(@($btnGo, $btnQuit))
+
+    $script:licDlg = $dlg; $script:licBox = $box; $script:licMsg = $msg
+    $btnGo.Add_Click({
+        $key = $script:licBox.Text.Trim()
+        if (-not $key) { $script:licMsg.ForeColor = $cRed; $script:licMsg.Text = 'Please enter your code.'; return }
+        $script:licMsg.ForeColor = $cMuted; $script:licMsg.Text = 'Checking your code...'
+        $script:licDlg.Cursor = [Windows.Forms.Cursors]::WaitCursor
+        $script:licDlg.Refresh()
+        $res = Request-Activation $key
+        $script:licDlg.Cursor = [Windows.Forms.Cursors]::Default
+        if ($res.Ok) { $script:licenseOk = $true; $script:licDlg.Close() }
+        else { $script:licMsg.ForeColor = $cRed; $script:licMsg.Text = $res.Message }
+    })
+    $btnQuit.Add_Click({ $script:licDlg.Close() })
+    $dlg.AcceptButton = $btnGo
+    [void]$dlg.ShowDialog()
+    return $script:licenseOk
+}
+
+if ($LicenseProductId -and -not (Test-StoredLicense)) {
+    if (-not (Show-LicenseLogin)) { exit }
+}
+
 # Header
 $header = New-Object Windows.Forms.Panel
 $header.Location = New-Object Drawing.Point(0, 0); $header.Size = New-Object Drawing.Size(900, 112); $header.BackColor = $cHead
@@ -749,6 +880,18 @@ $btnBoost = New-FlatButton 'Gaming Boost' 640 34 140 44 $cBlue ([Drawing.Color]:
 $btnUndo  = New-FlatButton 'Undo all' 790 34 90 44 $cRow $cText
 $header.Controls.AddRange(@($btnBoost, $btnUndo))
 $header.Controls.Add((New-Label "v$AppVersion" 790 88 90 18 8 ([Drawing.FontStyle]::Regular) $cMuted))
+if ($LicenseProductId) {
+    $lnkOut = New-Label 'Sign out this PC' 676 88 108 18 8 ([Drawing.FontStyle]::Regular) $cMuted
+    $lnkOut.Cursor = [Windows.Forms.Cursors]::Hand
+    $lnkOut.Add_Click({
+        $ans = [Windows.Forms.MessageBox]::Show('Sign out and free up your code so you can use it on another PC?', 'Sign out', 'YesNo', 'Question')
+        if ($ans -ne 'Yes') { return }
+        Invoke-Deactivate
+        [void][Windows.Forms.MessageBox]::Show('This PC has been signed out.', 'TC Tweaks')
+        $form.Close()
+    })
+    $header.Controls.Add($lnkOut)
+}
 $form.Controls.Add($header)
 
 # Navigation
@@ -874,6 +1017,31 @@ $Actions = @(
                } else { $parts += "$($t.N): no reply" }
            }
            return ('Average ping  ->  ' + ($parts -join '     '))
+       } },
+
+    @{ Name='Make a game use your best graphics card'; Btn='Choose game'
+       Desc='Laptops often run games on weak built-in graphics. Pick the game file to use your strong card.'
+       Run={
+           $dlg = New-Object Windows.Forms.OpenFileDialog
+           $dlg.Title = 'Pick the game program (.exe)'
+           $dlg.Filter = 'Programs (*.exe)|*.exe'
+           if ($dlg.ShowDialog() -ne 'OK') { return 'Cancelled. Nothing was changed.' }
+           $k = 'HKCU:\Software\Microsoft\DirectX\UserGpuPreferences'
+           if (-not (Test-Path $k)) { New-Item -Path $k -Force | Out-Null }
+           Set-ItemProperty -Path $k -Name $dlg.FileName -Value 'GpuPreference=2;' -Type String
+           return ('Done. ' + [IO.Path]::GetFileName($dlg.FileName) + ' will now use your high-performance graphics card. Restart the game.')
+       } },
+
+    @{ Name='Undo graphics card choice for a game'; Btn='Choose game'
+       Desc='Puts a game back to the normal Windows graphics setting.'
+       Run={
+           $dlg = New-Object Windows.Forms.OpenFileDialog
+           $dlg.Title = 'Pick the game program (.exe)'
+           $dlg.Filter = 'Programs (*.exe)|*.exe'
+           if ($dlg.ShowDialog() -ne 'OK') { return 'Cancelled. Nothing was changed.' }
+           $k = 'HKCU:\Software\Microsoft\DirectX\UserGpuPreferences'
+           Remove-ItemProperty -Path $k -Name $dlg.FileName -ErrorAction SilentlyContinue
+           return ('Done. ' + [IO.Path]::GetFileName($dlg.FileName) + ' is back to the Windows default.')
        } },
 
     @{ Name='Clear temporary files'; Btn='Clean'
