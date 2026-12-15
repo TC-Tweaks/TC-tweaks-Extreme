@@ -10,7 +10,7 @@ param([switch]$Updated)
 $AppVersion = '1.4.0'
 
 # Paste the web address of the newest TCTweaks.ps1 between the quotes to turn on auto-update.
-$UpdateUrl = ''
+$UpdateUrl = 'https://raw.githubusercontent.com/TC-Tweaks/TC-tweaks-Extreme/refs/heads/main/tweaks/TCTweaks.ps1'
 
 # Lemon Squeezy product ID. When this is filled in, a purchase code is needed to use the app.
 # Blank = no login (use this for your own testing copy).
